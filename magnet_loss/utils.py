@@ -1,134 +1,90 @@
-#import tensorflow as tf
-import numpy as np
+import os
+
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from matplotlib import offsetbox
-from mpl_toolkits.axes_grid1 import ImageGrid
-from sklearn.utils import linear_assignment_
-from scipy.stats import itemfreq
+import numpy as np
+from scipy.optimize import linear_sum_assignment
 from sklearn.cluster import KMeans
-from itertools import chain
-import pdb
+
 
 # Visualization
-def moving_average(a, n=3) :
+def moving_average(a, n=3):
     # Adapted from http://stackoverflow.com/questions/14313510/does-numpy-have-a-function-for-calculating-moving-average
     ret = np.cumsum(a, dtype=float)
     ret[n:] = ret[n:] - ret[:-n]
     return ret[n - 1:] / n
 
-def plot_smooth(history, name):
-    #pdb.set_trace()
-    plt.plot(history, 'c', moving_average(history, 20), 'b')
-    plt.savefig("results" + str(name) + '.svg')
 
-def show_images(H):
-    # make a square grid
-    num = H.shape[0]
-    rows = int(np.ceil(np.sqrt(float(num))))
-
-    fig = plt.figure(1, [10, 10])
-    grid = ImageGrid(fig, 111, nrows_ncols=[rows, rows])
-
-    for i in range(num):
-        grid[i].axis('off')
-        grid[i].imshow(H[i], cmap='Greys')
-
-    # Turn any unused axes off
-    for j in range(i, len(grid)):
-        grid[j].axis('off')
+def plot_smooth(history, path, window=100, ylabel='magnet loss'):
+    """Plot a raw curve and its moving average and save it to ``path``."""
+    history = np.asarray(history, dtype=float)
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(history, color='#9ecae1', linewidth=0.6, label='batch')
+    if len(history) >= window:
+        ax.plot(np.arange(window - 1, len(history)), moving_average(history, window),
+                color='#08519c', linewidth=1.5, label=f'moving average ({window})')
+    ax.set_xlabel('iteration')
+    ax.set_ylabel(ylabel)
+    ax.legend()
+    fig.tight_layout()
+    _savefig(fig, path)
 
 
-def plot_embedding(X, y, imgs=None, title=None, name=None):
-    # Adapted from http://scikit-learn.org/stable/auto_examples/manifold/plot_lle_digits.html
-    x_min, x_max = np.min(X, 0), np.max(X, 0)
-    X = (X - x_min) / (x_max - x_min)
-
-    # Plot colors numbers
-    plt.figure(figsize=(10,10))
-    ax = plt.subplot(111)
-    for i in range(X.shape[0]):
-        # plot colored number
-        plt.text(X[i, 0], X[i, 1], str(y[i]),
-                 color=plt.cm.Set1(y[i] / 10.),
-                 fontdict={'weight': 'bold', 'size': 9})
-
-    # Add image overlays
-    if imgs is not None and hasattr(offsetbox, 'AnnotationBbox'):
-        # only print thumbnails with matplotlib > 1.0
-        shown_images = np.array([[1., 1.]])  # just something big
-        for i in range(X.shape[0]):
-            dist = np.sum((X[i] - shown_images) ** 2, 1)
-            if np.min(dist) < 4e-3:
-                # don't show points that are too close
-                continue
-            shown_images = np.r_[shown_images, [X[i]]]
-            imagebox = offsetbox.AnnotationBbox(
-                offsetbox.OffsetImage(imgs[i], cmap=plt.cm.gray_r), X[i])
-            ax.add_artist(imagebox)
-
-    plt.xticks([]), plt.yticks([])
+def plot_embedding(X, y, path, title=None, max_points=10000):
+    """Scatter plot of a 2-D embedding colored by class, saved to ``path``."""
+    X = np.asarray(X)[:max_points]
+    y = np.asarray(y)[:max_points]
+    if X.shape[1] != 2:
+        raise ValueError("plot_embedding expects a 2-D embedding")
+    fig, ax = plt.subplots(figsize=(6, 6))
+    cmap = plt.get_cmap('tab10')
+    for i, c in enumerate(np.unique(y)):
+        mask = y == c
+        ax.scatter(X[mask, 0], X[mask, 1], s=2, color=cmap(i % 10), label=str(c), alpha=0.6)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.legend(markerscale=5, loc='best', fontsize=8)
     if title is not None:
-        plt.title(title)
-
-    plt.savefig("results/" + str(name) + '.svg')
-
-def zip_chain(a, b):
-    return list(chain(*zip(a, b)))
+        ax.set_title(title)
+    fig.tight_layout()
+    _savefig(fig, path)
 
 
-def plot_metric(*args, **kwargs):
-
-    name = args[0]
-    plot_data = []
-    for i in range(1, len(args), 2):
-        metrics = args[i]
-        d = [m[name] for m in metrics]
-        color = args[i + 1]
-        plot_data.extend(zip_chain(d, color * len(d)))
-
-    plt.plot(*plot_data)
-    if kwargs['title']:
-        plt.title(kwargs['title'])
-    plt.show()
-
+def _savefig(fig, path):
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    fig.savefig(path, dpi=100)
+    plt.close(fig)
 
 
 # Evaluation
-
 def compute_rand_index(emb, labels):
     """
     https://en.wikipedia.org/wiki/Rand_index
     """
+    labels = np.asarray(labels)
     n = len(emb)
     k = np.unique(labels).size
 
-    m = KMeans(k)
-    m.fit(emb)
-    emb_labels = m.predict(emb)
+    emb_labels = KMeans(n_clusters=k, n_init=10).fit_predict(emb)
 
-    agreements = 0
-    for i, j in zip(*np.triu_indices(n, 1)):
-        emb_same = emb_labels[i] == emb_labels[j]
-        gt_same = labels[i] == labels[j]
-
-        if emb_same == gt_same:
-            agreements += 1
-
-    return float(agreements) / (n * (n-1) / 2)
+    emb_same = emb_labels[:, None] == emb_labels[None, :]
+    gt_same = labels[:, None] == labels[None, :]
+    iu = np.triu_indices(n, 1)
+    agreements = np.sum(emb_same[iu] == gt_same[iu])
+    return float(agreements) / (n * (n - 1) / 2)
 
 
 def unsupervised_clustering_accuracy(emb, labels):
-    k = np.unique(labels).size
-    kmeans = KMeans(n_clusters=k, max_iter=35, n_init=15, n_jobs=-1).fit(emb)
-    emb_labels = kmeans.labels_
-    G = np.zeros((k,k))
-    for i in range(k):
-        lbl = labels[emb_labels == i]
-        uc = itemfreq(lbl)
-        for uu, cc in uc:
-            G[i,uu] = -cc
-    A = linear_assignment_.linear_assignment(G)
-    acc = 0.0
-    for (cluster, best) in A:
-        acc -= G[cluster,best]
-    return acc / float(len(labels))
+    """Accuracy of k-means clusters of ``emb`` under the best one-to-one
+    matching of clusters to labels."""
+    labels = np.asarray(labels)
+    classes, label_idx = np.unique(labels, return_inverse=True)
+    k = classes.size
+    emb_labels = KMeans(n_clusters=k, max_iter=35, n_init=15).fit(emb).labels_
+    G = np.zeros((k, k))
+    np.add.at(G, (emb_labels, label_idx), 1)
+    rows, cols = linear_sum_assignment(-G)
+    return G[rows, cols].sum() / float(len(labels))

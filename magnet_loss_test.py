@@ -1,141 +1,169 @@
-import matplotlib
-matplotlib.use('agg')
-import matplotlib.pyplot as plt
+"""Train a ConvNet with the magnet loss and evaluate it with the
+k-nearest-cluster classifier of Rippel et al. (ICLR 2016).
+
+    python magnet_loss_test.py --mnist
+"""
+import json
+import os
+import random
+import time
+from math import ceil
 
 import numpy as np
-from math import ceil
-from tqdm import tqdm
-import pdb
-
 import torch
-import torch.nn as nn
-from torch.autograd import Variable
-import torch.nn.functional as F
-from torch.utils.data import DataLoader
 from torch import optim
-import torch.nn.init as init
-
-import torchvision
-from torchvision.datasets import MNIST, CIFAR10
-from torchvision import transforms
-import torchvision.models as models
-
-from models.vgg import VGG
-from models.lenet import LeNet
-
-from magnet_loss.magnet_tools import *
-from magnet_loss.magnet_loss import MagnetLoss
-from magnet_loss.utils import plot_embedding, plot_smooth
-
-from utils.train_settings import parse_settings
-from utils.sampler import SubsetSequentialSampler
-from utils.average_meter import AverageMeter
-
-from visualizer.visualizer import VisdomLinePlotter
 
 from datasets.load_dataset import load_dataset
+from magnet_loss.magnet_loss import MagnetLoss
+from magnet_loss.magnet_tools import ClusterBatchBuilder, compute_reps, magnet_error
+from magnet_loss.utils import plot_embedding, plot_smooth
+from models.lenet import LeNet
+from models.vgg import VGG
+from utils.average_meter import AverageMeter
+from utils.train_settings import get_device, parse_settings, save_checkpoint
 
-args = parse_settings()
 
-def run_magnet_loss():
-	'''
-	Test function for the magnet loss
-	'''
-	m = 8
-	d = 8
-	k = 8
-	alpha = 1.0
-	batch_size = m * d
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
-	global plotter
-	plotter = VisdomLinePlotter(env_name=args.name)
 
-	trainloader, testloader, trainset, testset, n_train = load_dataset(args)
+def build_model(dataset, emb_dim):
+    if dataset == 'cifar10':
+        return VGG(depth=16, num_classes=emb_dim)
+    return LeNet(emb_dim)
 
-	emb_dim = 2
-	n_epochs = 15
-	epoch_steps = len(trainloader)
-	n_steps = epoch_steps * 15
-	cluster_refresh_interval = epoch_steps
 
-	if args.mnist:
-		model = torch.nn.DataParallel(LeNet(emb_dim)).cuda()
-	if args.cifar10:
-		model = torch.nn.DataParallel(VGG(depth=16, num_classes=emb_dim))
-	print(model)
+def load_batch(dataset, indexes, device):
+    """Stack the (transformed) images of ``indexes`` into one batch."""
+    imgs = torch.stack([dataset[int(i)][0] for i in indexes])
+    return imgs.to(device)
 
-	optimizer = optim.Adam(model.parameters(), lr=args.lr)
 
-	minibatch_magnet_loss = MagnetLoss()
+def evaluate(model, builder, trainset_eval, testset, test_labels, variance, args, device):
+    """Refresh the cluster index on the current embedding and report the
+    k-nearest-cluster test error with L = args.eval_l clusters."""
+    train_reps = compute_reps(model, trainset_eval, args.eval_batch_size, device, args.num_workers)
+    builder.update_clusters(train_reps)
+    test_reps = compute_reps(model, testset, args.eval_batch_size, device, args.num_workers)
+    err = magnet_error(test_reps, test_labels, builder.centroids, builder.centroid_labels(),
+                       variance, args.eval_l)
+    return err, train_reps, test_reps
 
-	images = getattr(trainset, 'train_data')
-	labels = getattr(trainset, 'train_labels')
 
-	# Get initial embedding
-	initial_reps = compute_reps(model, trainset, 400)
+def run_magnet_loss(argv=None):
+    args = parse_settings(argv)
+    set_seed(args.seed)
+    device = get_device(args.device)
+    m, d, k = args.m, args.d, args.k
+    print(f"device: {device}  dataset: {args.dataset}  M={m} D={d} K={k} alpha={args.alpha} "
+          f"emb_dim={args.emb_dim}")
 
-	if args.cifar10:
-		labels = np.array(labels, dtype=np.float32)
+    plotter = None
+    if args.visdom:
+        from visualizer.visualizer import VisdomLinePlotter
+        plotter = VisdomLinePlotter(env_name=args.name)
 
-	# Create batcher
-	batch_builder = ClusterBatchBuilder(labels, k, m, d)
-	batch_builder.update_clusters(initial_reps)
+    trainset, trainset_eval, testset = load_dataset(args.dataset, args.data_dir)
+    train_labels = np.asarray(trainset.targets)
+    test_labels = np.asarray(testset.targets)
 
-	batch_losses = []
+    model = build_model(args.dataset, args.emb_dim).to(device)
+    optimizer = optim.Adam(model.parameters(), lr=args.lr)
+    criterion = MagnetLoss(alpha=args.alpha)
 
-	batch_example_inds, batch_class_inds = batch_builder.gen_batch()
-	trainloader.sampler.batch_indices = batch_example_inds
+    batch_size = m * d
+    steps_per_epoch = ceil(len(trainset) / batch_size)
+    n_steps = args.max_steps if args.max_steps is not None else args.epochs * steps_per_epoch
+    refresh_every = args.refresh_every or steps_per_epoch
+    print(f"{n_steps} iterations of {batch_size} examples, cluster index refreshed every "
+          f"{refresh_every} iterations")
 
-	_ = model.train()
+    os.makedirs(args.out_dir, exist_ok=True)
+    plots = not args.no_plots and args.emb_dim == 2
 
-	losses = AverageMeter()
+    # Initial cluster index on the untrained embedding
+    builder = ClusterBatchBuilder(train_labels, k, m, d, seed=args.seed)
+    train_reps = compute_reps(model, trainset_eval, args.eval_batch_size, device, args.num_workers)
+    builder.update_clusters(train_reps)
+    init_variance = float(((train_reps - builder.centroids[builder.assignments]) ** 2).sum()
+                          / (len(train_reps) - 1))
+    test_reps = compute_reps(model, testset, args.eval_batch_size, device, args.num_workers)
+    init_err = magnet_error(test_reps, test_labels, builder.centroids, builder.centroid_labels(),
+                            init_variance, args.eval_l)
+    print(f"step      0: test error (kNC, L={args.eval_l}) {100 * init_err:.2f}% before training")
+    if plots:
+        plot_embedding(test_reps, test_labels, os.path.join(args.out_dir, 'embedding_000000.png'),
+                       title='test embedding, iteration 0')
 
-	for i in tqdm(range(n_steps)):
-		for batch_idx, (img, target) in enumerate(trainloader):
+    # sigma^2 for evaluation: running average of the batch estimates (EMA)
+    running_variance = None
+    var_momentum = 0.99
 
-			img = Variable(img).cuda()
-			target = Variable(target).cuda()
+    history = {'step': [0], 'test_error': [init_err], 'train_loss': [None]}
+    batch_losses = []
+    window = AverageMeter()
+    model.train()
+    start = time.time()
 
-			optimizer.zero_grad()
-			output, features = model(img)
+    for step in range(1, n_steps + 1):
+        batch_example_inds, batch_class_inds = builder.gen_batch()
+        img = load_batch(trainset, batch_example_inds, device)
 
-			batch_loss, batch_example_losses = minibatch_magnet_loss(output,
-													   	  			batch_class_inds,
-													   	  			m,
-													   	  			d,
-													   	  			alpha)
-			batch_loss.backward()
-			optimizer.step()
+        optimizer.zero_grad()
+        output, _ = model(img)
+        batch_loss, batch_example_losses, variance = criterion(output, batch_class_inds, m, d)
+        batch_loss.backward()
+        optimizer.step()
 
-		# Update loss index
-		batch_builder.update_losses(batch_example_inds,
-									batch_example_losses)
+        # Update the loss index used to sample seed clusters
+        builder.update_losses(batch_example_inds, batch_example_losses)
 
-		batch_losses.append(batch_loss.data[0])
+        loss_value = batch_loss.item()
+        batch_losses.append(loss_value)
+        window.update(loss_value)
+        v = variance.item()
+        running_variance = v if running_variance is None else \
+            var_momentum * running_variance + (1 - var_momentum) * v
 
-		if not i % 1000:
-			print (i, batch_loss)
+        if plotter is not None:
+            plotter.plot('loss', 'train', step, loss_value)
 
-		if not i % cluster_refresh_interval:
-			print("Refreshing clusters")
-			reps = compute_reps(model, trainset, 400)
-			batch_builder.update_clusters(reps)
+        if step % args.log_every == 0:
+            print(f"step {step:6d}/{n_steps}  loss {window.avg:.4f}  sigma^2 {running_variance:.4g}  "
+                  f"({time.time() - start:.0f}s)")
+            window.reset()
 
-		if not i % 2000:
-			n_plot = 10000
-			plot_embedding(compute_reps(model, trainset, 400)[:n_plot], labels[:n_plot], name=i)
+        if step % refresh_every == 0 or step == n_steps:
+            err, train_reps, test_reps = evaluate(model, builder, trainset_eval, testset, test_labels,
+                                                  running_variance, args, device)
+            epoch_loss = float(np.mean(batch_losses[-refresh_every:]))
+            history['step'].append(step)
+            history['test_error'].append(err)
+            history['train_loss'].append(epoch_loss)
+            print(f"step {step:6d}: cluster index refreshed; mean loss {epoch_loss:.4f}, "
+                  f"test error (kNC, L={args.eval_l}) {100 * err:.2f}%")
+            if plots:
+                plot_embedding(test_reps, test_labels,
+                               os.path.join(args.out_dir, f'embedding_{step:06d}.png'),
+                               title=f'test embedding, iteration {step}')
 
-		batch_example_inds, batch_class_inds = batch_builder.gen_batch()
-		trainloader.sampler.batch_indices = batch_example_inds
+    # Plot loss curve and save the final model
+    if not args.no_plots:
+        plot_smooth(batch_losses, os.path.join(args.out_dir, 'batch_losses.png'))
+    save_checkpoint({'state_dict': model.state_dict(),
+                     'centroids': builder.centroids,
+                     'centroid_labels': builder.centroid_labels(),
+                     'variance': running_variance,
+                     'args': vars(args)}, is_best=False, args=args)
+    with open(os.path.join(args.out_dir, 'history.json'), 'w') as f:
+        json.dump(history, f, indent=2)
 
-		losses.update(batch_loss, 1)
+    print(f"done in {time.time() - start:.0f}s; final test error {100 * history['test_error'][-1]:.2f}%; "
+          f"outputs in {args.out_dir}")
+    return history
 
-		# Log the training loss
-		if args.visdom:
-			plotter.plot('loss', 'train', i, losses.avg.data[0])
-
-	# Plot loss curve
-	plot_smooth(batch_losses, "batch-losses")
 
 if __name__ == '__main__':
-	run_magnet_loss()
+    run_magnet_loss()
