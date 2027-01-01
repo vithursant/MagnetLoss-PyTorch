@@ -108,6 +108,20 @@ The loss jumps briefly after every cluster index refresh, as the batches are the
 |9,380 | <img src="results/mnist_embedding_009380.png" width="300">|
 |14,070 | <img src="results/mnist_embedding_014070.png" width="300">|
 
+### On an NVIDIA GPU
+
+The same commands on an RTX 5090 (CUDA 13.2, PyTorch 2.16, seed 0). Runs on CUDA and MPS do not follow identical trajectories, so the numbers differ slightly from the ones above.
+
+| Command | Time | Final mean loss | kNC test error |
+|:--|:--:|:--:|:--:|
+| `--mnist` (2-D, 15 epochs) | 60 s | 0.077 | 4.97% |
+| `--mnist --emb-dim 16` (15 epochs) | 43 s | 0.003 | 0.91% |
+| `--cifar10 --emb-dim 16 --epochs 50 --num-workers 8` (VGG-16) | 391 s | 0.184 | 14.64% |
+
+CIFAR-10 magnet loss per iteration (test error 77.20% before training, 71.87% after epoch 1, 21.52% after epoch 20, 14.64% after epoch 50):
+
+<img src="results/cifar10_batch_losses.png" width="500">
+
 ### Citing MagnetLoss-PyTorch
 If you use MagnetLoss-PyTorch in a scientific publication, I would appreciate references to the source code.
 
