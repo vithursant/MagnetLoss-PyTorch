@@ -1,4 +1,16 @@
-data/
+# Python
+__pycache__/
 *.pyc
 *.py~
+.pytest_cache/
+
+# Environments
+.venv/
+venv/
+
+# Datasets, checkpoints and run outputs
+data/
+runs/
+*.pth
+*.pth.tar
 *.eps
